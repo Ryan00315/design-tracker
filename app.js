@@ -8342,22 +8342,84 @@ window.openEditSubProjectModal = (projId, subProjName) => {
     document.getElementById("general-edit-modal").classList.add("active");
 };
 
-// 🌟 1. 一鍵刪除整組子專案 (包含底下所有細項)
+// 🌟 一鍵刪除整組子專案 (若正處於最高主管簽核中且無其他待審項目，自動取消簽核並回到未完成專案)
 window.deleteEntireSubProject = async (projId, subProjName) => {
   if (!confirm(`確定要刪除整個子專案【${subProjName}】嗎？\n底下所有的任務細項將會被全部清除！`)) return;
 
   const proj = allProjectsData.find(p => p.id === projId);
   if (!proj) return;
 
-  // 過濾掉該子專案的所有細項與相關指派通知
+  const myName = currentUserData.name || auth.currentUser?.email?.split('@')[0] || "人員";
+  const myDept = currentUserData.dept || "設計部";
+  const ts = new Date().toLocaleString('zh-TW', { hour12: false });
+
+  // 1. 過濾掉該子專案的所有細項
   const remainingTasks = (proj.tasks || []).filter(t => 
     t.parentSubProject !== subProjName && 
     !(t.name && t.name.includes(`[${subProjName}]`))
   );
 
-  await updateDoc(doc(db, "projects", projId), { tasks: remainingTasks });
-  alert(`✅ 已成功刪除子專案【${subProjName}】及所有細項！`);
-  renderProjects();
+  const updatePayload = { tasks: remainingTasks };
+  let didCancelApproval = false;
+
+  // 2. 🌟 檢查目前專案是否卡在「簽核中 (pending_approval)」
+  if (proj.status === 'pending_approval') {
+    // 檢查剩餘任務中，是否還有其他「待確認接收 (isPendingAcceptance)」的跨部門子專案
+    const stillHasPendingCrossDept = remainingTasks.some(t => {
+      if (!t.isSubProjectTask || !t.isPendingAcceptance) return false;
+      if (!t.assigneeId || t.assigneeId === proj.ownerId) return false;
+      const u = allUsersList.find(x => x.uid === t.assigneeId);
+      const uDept = u ? (u.dept || "設計部") : myDept;
+      return uDept !== myDept;
+    });
+
+    // 若已無其他待審跨部門子專案，且專案本身不是「純開案簽核（無跨部門協作）」
+    const isPureOpenApproval = (proj.approvalConfig?.isNeedApproval === true && proj.approvalConfig?.isApplyCollab !== true);
+
+    if (!stillHasPendingCrossDept && !isPureOpenApproval) {
+      didCancelApproval = true;
+      updatePayload.status = 'active';
+      updatePayload.approvalConfig = {
+        isNeedApproval: false,
+        isApplyCollab: false,
+        approvalDesc: '',
+        currentStage: 'done',
+        currentAssigneeUid: '',
+        approvalStatus: 'none'
+      };
+
+      const history = Array.isArray(proj.approvalHistory) ? [...proj.approvalHistory] : [];
+      history.push({
+        step: '↩️ 刪除子專案並取消簽核',
+        operatorName: myName,
+        operatorUid: auth.currentUser?.uid || "",
+        role: roleNames[currentUserData.role] || currentUserData.role,
+        time: ts,
+        remark: `開案者已刪除待審子專案【${subProjName}】，系統自動撤回簽核流程並恢復為正常執行。`
+      });
+      updatePayload.approvalHistory = history;
+    }
+  }
+
+  try {
+    await updateDoc(doc(db, "projects", projId), updatePayload);
+
+    if (didCancelApproval) {
+      alert(`✅ 已刪除子專案【${subProjName}】，並自動取消最高主管簽核流程！\n專案已恢復正常並移回【未完成】清單，可繼續更新進度。`);
+      setProjectFilter('ongoing');
+      selectProject(projId);
+    } else {
+      alert(`✅ 已成功刪除子專案【${subProjName}】及所有細項！`);
+      renderProjects();
+    }
+
+    if (typeof window.renderNotifications === 'function') {
+      window.renderNotifications();
+    }
+  } catch (err) {
+    console.error("刪除子專案失敗：", err);
+    alert("刪除子專案失敗：" + err.message);
+  }
 };
 
 // 🌟 2. 開啟「為現有子專案追加細項」彈窗
