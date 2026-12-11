@@ -3120,8 +3120,8 @@ function renderProjects() {
           // 🌟 權限判定：必須是系統管理員、主專案開案者，或是「該子專案的負責人」才有權限操作
           const subProjAssigneeId = item.tasks && item.tasks.length > 0 ? item.tasks[0].assigneeId : null;
           const isMySubProject = (subProjAssigneeId === auth.currentUser.uid);
-          const canOperateThisSubProj = isOtherProcureViewer ? false : (isGlobalAdmin || isProjOwner || isMySubProject);
-
+          const isTopOrAdmin = (isGlobalAdmin || currentUserData.role === 'top_manager');
+          const canOperateThisSubProj = isTopOrAdmin ? true : (isOtherProcureViewer ? false : (isProjOwner || isMySubProject));
           // 🌟 1. 【➕】無底色按鈕，靠右對齊放於名稱欄尾端
           const addSubTaskBtn = canOperateThisSubProj
             ? `<button type="button" onclick="event.stopPropagation(); openAddSubTaskToSubProjModal('${activeProj.id}', '${item.parentSubProject}')" 
@@ -5648,7 +5648,7 @@ window.saveGeneralEdit = async () => {
   try {
     // 🌟 1. 處理子專案名稱與指派人員修改 (支援卷宗動態聯動)
     if (type === 'subproject_edit') {
-      const { projId, oldSubProjName, isAssigneeLocked } = currentEditData;
+      const { projId, oldSubProjName, isAssigneeLocked, isDirectBossAssign } = currentEditData;
       const proj = allProjectsData.find(p => p.id === projId);
       if (!proj) return alert("找不到專案！");
 
@@ -5658,7 +5658,6 @@ window.saveGeneralEdit = async () => {
       
       if (!newSubName) return alert("子專案名稱不可為空！");
 
-      // 取得新指派人員的姓名與卷宗權限
       let newAssigneeName = proj.ownerName;
       let isNewAssigneeDossier = false;
       if (newAssigneeId) {
@@ -5672,34 +5671,49 @@ window.saveGeneralEdit = async () => {
       let tasks = [...(proj.tasks || [])];
       let hasExistingApproval = false;
       let firstSubTaskIndex = -1;
+      const ts = new Date().toLocaleString('zh-TW', { hour12: false });
+      const myName = currentUserData.name || "主管";
 
-      // 批次更新屬於此子專案的細項，並尋找是否已有「簽核送審」
       tasks.forEach((t, i) => {
         if (t.isSubProjectTask && (t.parentSubProject === oldSubProjName || t.name.includes(`[${oldSubProjName}]`))) {
-          if (firstSubTaskIndex === -1) firstSubTaskIndex = i; // 記住第一筆細項的位置
-
+          if (firstSubTaskIndex === -1) firstSubTaskIndex = i;
           if (t.name.includes("簽核送審")) hasExistingApproval = true;
 
-          // 更新名稱：把 [舊名稱] 改成 [新名稱]
+          // 更新子專案名稱
           if (t.name.includes(`[${oldSubProjName}]`)) {
             t.name = t.name.replace(`[${oldSubProjName}]`, `[${newSubName}]`);
           }
           t.parentSubProject = newSubName;
 
-          // 🌟 若主管尚未核准 (沒被鎖定)，才允許更新人員
-          if (!isAssigneeLocked && newAssigneeId && t.assigneeId !== newAssigneeId) {
-            t.assigneeId = newAssigneeId;
-            t.assigneeName = newAssigneeName;
-            t.isPendingAcceptance = (newAssigneeId !== auth.currentUser?.uid);
+          // 🌟 若未鎖定且有選擇人員：變更負責人
+          if (!isAssigneeLocked && newAssigneeId) {
+            const isChanged = (t.assigneeId !== newAssigneeId);
+            // 若已 100% 完成的舊細項保留原紀錄；未完成的細項移交給新人員
+            if (!t.isCompleted) {
+              t.assigneeId = newAssigneeId;
+              t.assigneeName = newAssigneeName;
+              // 🌟 關鍵：最高主管/管理員直接指派時，設為 false 立即生效，專案立刻出現在被指派人清單！
+              t.isPendingAcceptance = isDirectBossAssign ? false : (newAssigneeId !== auth.currentUser?.uid);
+              
+              if (isChanged && isDirectBossAssign) {
+                if (!t.history) t.history = [];
+                t.history.push({
+                  timestamp: ts,
+                  progress: t.progress || 0,
+                  type: 'update',
+                  daysPassed: 0,
+                  delayReason: '',
+                  remark: `👑 主管【${myName}】直接指派給【${newAssigneeName}】`
+                });
+              }
+            }
           }
         }
       });
 
-      // 🌟 核心：卷宗人員切換邏輯 (只在人員未鎖定時執行)
+      // 卷宗人員切換邏輯
       if (!isAssigneeLocked) {
          if (isNewAssigneeDossier && !hasExistingApproval) {
-            // 是卷宗且沒簽核 -> 補入簽核送審
-            const ts = new Date().toLocaleString('zh-TW', { hour12: false });
             let defaultStart = getTodayStr();
             if (firstSubTaskIndex !== -1 && tasks[firstSubTaskIndex]) {
                defaultStart = tasks[firstSubTaskIndex].start;
@@ -5730,12 +5744,10 @@ window.saveGeneralEdit = async () => {
                 tasks.push(approvalTask);
             }
          } else if (!isNewAssigneeDossier && hasExistingApproval) {
-            // 不是卷宗卻有簽核 -> 拔掉簽核送審
             tasks = tasks.filter(t => !(t.isSubProjectTask && t.parentSubProject === newSubName && t.name.includes("簽核送審")));
          }
       }
 
-      // 確保排序正確 (排除系統通知後按時間排)
       tasks.sort((a, b) => {
         if (a.name && a.name.includes("[系統通知]")) return -1;
         if (b.name && b.name.includes("[系統通知]")) return 1;
@@ -5744,23 +5756,52 @@ window.saveGeneralEdit = async () => {
 
       const updatePayload = { tasks };
 
-      // 若未鎖定且更換了人員，將新負責人加入專案協作成員名單
       if (!isAssigneeLocked && newAssigneeId) {
         let collabUids = Array.isArray(proj.collaboratorUids) ? [...proj.collaboratorUids] : [];
         if (!collabUids.includes(newAssigneeId)) collabUids.push(newAssigneeId);
         updatePayload.collaboratorUids = collabUids;
 
-        // 若專案正在審核中，同步更新送審備註讓主管看到
-        if (proj.status === 'pending_approval' && proj.approvalConfig) {
+        // 🌟 若為最高主管/管理員直接指派，寫入歷程並確保狀態為 active 立即生效
+        if (isDirectBossAssign) {
+          const history = Array.isArray(proj.approvalHistory) ? [...proj.approvalHistory] : [];
+          history.push({
+            step: '👑 主管變更子專案指派',
+            operatorName: myName,
+            operatorUid: auth.currentUser?.uid || "",
+            role: roleNames[currentUserData.role] || currentUserData.role,
+            time: ts,
+            remark: `將子專案【${newSubName}】指派給【${newAssigneeName}】（立即生效）`
+          });
+          updatePayload.approvalHistory = history;
+
+          // 若專案原本還在待指派簽核中，一併核准生效並清空待審指派人
+          if (proj.status === 'pending_approval') {
+            updatePayload.status = 'active';
+            updatePayload["approvalConfig.approvalStatus"] = 'approved';
+            updatePayload["approvalConfig.currentAssigneeUid"] = "";
+          }
+        } else if (proj.status === 'pending_approval' && proj.approvalConfig) {
           updatePayload["approvalConfig.approvalDesc"] = `子專案【${newSubName}】已更換指派人員為【${newAssigneeName}】，待主管審核。`;
         }
       }
 
-      // 寫入 Firebase 資料庫
       await updateDoc(doc(db, "projects", projId), updatePayload);
+
+      // 發送 Email 通知新指派人員
+      if (isDirectBossAssign && newAssigneeId && newAssigneeId !== auth.currentUser?.uid) {
+        sendNotificationEmail({
+          targetUid: newAssigneeId,
+          projTitle: proj.title,
+          type: '主管指派子專案通知',
+          reason: `主管【${myName}】已將專案【${proj.title}】的子專案【${newSubName}】指派給您，專案已直接加入您的未完成清單。`,
+          senderName: myName
+        });
+      }
+
       closeGeneralEditModal();
-      alert("✅ 子專案資訊已更新！");
+      alert(`✅ 子專案【${newSubName}】已更新！${isDirectBossAssign && newAssigneeId ? `已直接指派給【${newAssigneeName}】，專案已立即顯示於該人員清單中。` : ''}`);
       renderProjects();
+      if (typeof window.renderNotifications === 'function') window.renderNotifications();
       return;
     }
     
@@ -8295,7 +8336,7 @@ function loadProjects() {
   ); 
 }
 
-// 🌟 開啟編輯子專案彈窗（加入主管審核鎖定判斷）
+// 🌟 開啟編輯子專案彈窗（最高主管與管理員不受鎖定限制，可直接編輯指派人員）
 window.openEditSubProjectModal = (projId, subProjName) => {
     const proj = allProjectsData.find(p => p.id === projId);
     if (!proj) return;
@@ -8305,22 +8346,31 @@ window.openEditSubProjectModal = (projId, subProjName) => {
 
     let assigneeOptions = getSubProjectAssigneeOptions(currentAssigneeId);
 
-    // 🌟 核心判斷：最高主管是否已經審核通過/已指派生效？
-    // 1. 若專案已是 active 狀態，代表審核已過關
-    // 2. 若 approvalStatus 為 approved 或已完成指派 (如 pending_staff_accept)，也視為已核准
+    // 🌟 最高級主管與管理員具備強制變更指派權限
+    const isAdminOrTop = (currentUserData.role === 'admin' || currentUserData.role === 'top_manager');
+
     const isApprovedOrDispatched = (proj.status === 'active') || 
                                    (proj.approvalConfig?.approvalStatus === 'approved') ||
                                    (proj.approvalConfig?.approvalStatus === 'pending_staff_accept');
 
-    const lockHint = isApprovedOrDispatched 
-      ? `<div style="font-size:12px; color:var(--danger); margin-top:4px; font-weight:bold;">🔒 最高級主管已同意/指派，指派人員已鎖定禁止變更。</div>`
-      : `<div style="font-size:12px; color:#16a34a; margin-top:4px;">🔓 主管尚未簽核指派，您仍可自由調整指派人員。</div>`;
+    // 只有「非最高主管/管理員」且「已核准指派」時才鎖定
+    const shouldLockAssignee = !isAdminOrTop && isApprovedOrDispatched;
+
+    let lockHint = '';
+    if (isAdminOrTop) {
+      lockHint = `<div style="font-size:12px; color:#2563eb; margin-top:6px; font-weight:bold;">👑 最高級主管 / 管理員權限：可直接變更指派人員，儲存後將立即生效並顯示於該人員專案中。</div>`;
+    } else if (shouldLockAssignee) {
+      lockHint = `<div style="font-size:12px; color:var(--danger); margin-top:6px; font-weight:bold;">🔒 最高級主管已同意/指派，指派人員已鎖定禁止變更。</div>`;
+    } else {
+      lockHint = `<div style="font-size:12px; color:#16a34a; margin-top:6px;">🔓 主管尚未簽核指派，您仍可自由調整指派人員。</div>`;
+    }
 
     currentEditData = { 
       type: 'subproject_edit', 
       projId, 
       oldSubProjName: subProjName,
-      isAssigneeLocked: isApprovedOrDispatched // 記錄鎖定狀態傳給儲存函式
+      isAssigneeLocked: shouldLockAssignee,
+      isDirectBossAssign: isAdminOrTop // 標記是否為最高主管/管理員直接指派
     };
 
     document.getElementById("general-edit-title").innerText = `編輯子專案：${subProjName}`;
@@ -8332,14 +8382,22 @@ window.openEditSubProjectModal = (projId, subProjName) => {
         </div>
         <div class="form-group">
             <label class="form-label">指派人員</label>
-            <select id="edit-subproj-assignee" class="input-control" ${isApprovedOrDispatched ? 'disabled style="background:#f1f5f9; cursor:not-allowed;"' : ''}>
+            <select id="edit-subproj-assignee" class="input-control" ${shouldLockAssignee ? 'disabled style="background:#f1f5f9; cursor:not-allowed;"' : 'style="background:#fff; cursor:pointer;"'}>
                 ${assigneeOptions}
             </select>
             ${lockHint}
         </div>
     `;
 
-    document.getElementById("general-edit-modal").classList.add("active");
+    // 確保彈窗底部的儲存按鈕正常顯示
+    const modal = document.getElementById("general-edit-modal");
+    const defaultSaveBtn = Array.from(modal.querySelectorAll("button")).find(b => 
+      b.getAttribute("onclick")?.includes("saveGeneralEdit") || b.textContent.includes("儲存修改")
+    );
+    const defaultFooter = defaultSaveBtn ? defaultSaveBtn.closest("div") : null;
+    if (defaultFooter) defaultFooter.style.display = "";
+
+    modal.classList.add("active");
 };
 
 // 🌟 一鍵刪除整組子專案 (若正處於最高主管簽核中且無其他待審項目，自動取消簽核並回到未完成專案)
